@@ -64,6 +64,14 @@ pub struct Check {
     pub on: Rc<std::cell::Cell<bool>>,
 }
 
+/// A list over the text box whose rows put a value into it (the archive password vault's saved passwords): `items` are what the
+/// list shows (never the values themselves) and an id that `value_of` turns into the value when the row is picked.
+pub struct Fill {
+    pub label: SharedString,
+    pub items: Vec<(SharedString, u64)>,
+    pub value_of: Rc<dyn Fn(u64) -> Option<String>>,
+}
+
 /// A dialog's own controls under its message, in a view of their own. `has_keys` says whether one of its fields has the keyboard
 /// (the keys are then that field's); `enter` puts the keyboard on its first (`true`) or last field when Tab comes round.
 pub struct Body {
@@ -88,6 +96,7 @@ pub struct DialogView {
     choices: Vec<Choice>,
     checks: Vec<Check>,
     body: Option<Body>,
+    fill: Option<Fill>,
     buttons: Vec<Button>,
     side: Option<SideButton>,
     focus: FocusHandle,
@@ -267,9 +276,60 @@ fn pick_rich_inner(
     rx
 }
 
+/// The [`Fill`] list: a picked row puts its value into the text box (the list itself only ever shows the rows' names).
+fn fill_box(f: &Fill, input: Entity<InputState>, p: &Palette) -> AnyElement {
+    let items = f.items.clone();
+    let value_of = f.value_of.clone();
+    crate::select_box::select_box("dlg-fill", p, f.label.clone(), move |_| {
+        items
+            .iter()
+            .map(|(label, id)| {
+                let (id, input, value_of) = (*id, input.clone(), value_of.clone());
+                crate::select_box::Choice::new(label.clone(), false, move |window, cx| {
+                    if let Some(v) = value_of(id) {
+                        input.update(cx, |s, cx| s.set_value(v, window, cx));
+                    }
+                })
+            })
+            .collect()
+    })
+}
+
 /// A dialog whose text box hides what is typed (passwords).
 pub fn show_secret(title: impl Into<SharedString>, message: Option<String>, placeholder: String, buttons: Vec<Button>, window: &mut Window, cx: &mut App) {
     show_inner(title, message, Some((String::new(), placeholder)), true, false, Vec::new(), Vec::new(), buttons, None, None, None, None, window, cx)
+}
+
+/// [`show_secret`] with a [`Fill`] list over the text box and option rows and check boxes under it (an archive's password box with
+/// the vault's saved passwords, "Save in the vault" and "Assign to").
+#[allow(clippy::too_many_arguments)]
+pub fn show_secret_with(
+    title: impl Into<SharedString>,
+    message: Option<String>,
+    placeholder: String,
+    fill: Option<Fill>,
+    choices: Vec<Choice>,
+    checks: Vec<Check>,
+    buttons: Vec<Button>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let parts = Parts {
+        title: title.into(),
+        message,
+        input: Some((String::new(), placeholder)),
+        masked: true,
+        multiline: false,
+        choices,
+        checks,
+        buttons,
+        rich: None,
+        side: None,
+        body: None,
+        default: None,
+        fill,
+    };
+    show_parts(parts, window, cx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -289,9 +349,13 @@ fn show_inner(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let parts = Parts { title: title.into(), message, input, masked, multiline, choices, checks, buttons, rich, side, body, default, fill: None };
+    show_parts(parts, window, cx)
+}
+
+fn show_parts(parts: Parts, window: &mut Window, cx: &mut App) {
     crate::hover_tip::dismiss(cx);
     let restore = window.focused(cx);
-    let parts = Parts { title: title.into(), message, input, masked, multiline, choices, checks, buttons, rich, side, body, default };
     // on HyperGlass the dialog is a window of its own on the same glass: a dialog drawn inside the window can
     // only be a plain card over it. The same when the window could not hold a card above other programs' windows:
     // the desktop's cover window is below every one of them, so a delete asked there would sink under whatever
@@ -324,6 +388,7 @@ struct Parts {
     side: Option<SideButton>,
     body: Option<MakeBody>,
     default: Option<usize>,
+    fill: Option<Fill>,
 }
 
 /// What a dialog window of its own is made of: (glass, backdrop, opaque card). Automatic keeps the glass it always had.
@@ -438,7 +503,7 @@ const PLAIN_W: f32 = 440.;
 const RICH_W: f32 = 520.;
 
 fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, cx: &mut App) -> Entity<DialogView> {
-    let Parts { title, message, input, masked, multiline, choices, checks, buttons, rich, side, body, default } = parts;
+    let Parts { title, message, input, masked, multiline, choices, checks, buttons, rich, side, body, default, fill } = parts;
     cx.new(|cx| {
         let me: WeakEntity<DialogView> = cx.weak_entity();
         let body = body.map(|make| {
@@ -505,6 +570,7 @@ fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, 
             choices,
             checks,
             body,
+            fill,
             buttons,
             side,
             default,
@@ -875,6 +941,7 @@ impl Render for DialogView {
                             .gap_3()
                             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
                             .children(self.message.clone().map(|m| div().text_sm().text_color(p.text_secondary).child(m)))
+                            .children(self.fill.as_ref().zip(self.input.clone()).map(|(f, input)| fill_box(f, input, &p)))
                             .children(self.input.as_ref().map(|i| text_box(i, self.masked, None, if self.error.is_some() { p.danger } else { p.accent }, &p)))
                             .children(self.textarea.as_ref().map(|t| textarea_box(t, if self.error.is_some() { p.danger } else { p.accent }, &p)))
                             .children(self.body.as_ref().map(|b| b.view.clone()))

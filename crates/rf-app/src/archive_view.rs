@@ -411,30 +411,67 @@ pub fn delete_inside(cx: &mut gpui_kit::App, archive: PathBuf, inners: Vec<Strin
     );
 }
 
+/// The password box's "Assign to" choice as a vault route: 0 none, 1 this archive, 2 its folder. An archive inside another is
+/// routed by the outer archive on the disk (the inner one has no path of its own once the outer one is closed). Disk access.
+pub(crate) fn route_for(archive: &Path, choice: usize) -> Option<crate::archive_vault::Route> {
+    use crate::archive_vault::{Route, RouteKind};
+    let disk = split(archive).map(|(a, _)| a).unwrap_or_else(|| archive.to_path_buf());
+    match choice {
+        1 => Some(Route { path: disk, kind: RouteKind::File }),
+        2 => Some(Route { path: disk.parent()?.to_path_buf(), kind: RouteKind::Folder }),
+        _ => None,
+    }
+}
+
 /// Asks for an archive's password; `then` runs once one was entered.
 pub fn ask_password(archive: PathBuf, wrong: bool, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App, then: impl Fn(&mut gpui_kit::App) + 'static) {
-    use crate::prompt::{Button, Kind};
-    let msg = if wrong { t!("Parola yanlış. Tekrar deneyin.") } else { t!("Bu arşiv parola ile korunuyor.") };
+    use crate::prompt::{Button, Check, Choice, Fill, Kind};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let msg = if routed_failed(&archive) {
+        t!("The password assigned to this path did not work.")
+    } else if wrong {
+        t!("Parola yanlış. Tekrar deneyin.")
+    } else {
+        t!("Bu arşiv parola ile korunuyor.")
+    };
     let name = rf_core::history::display_name(&archive);
-    crate::prompt::show_secret(
-        format!("{} — {name}", t!("Parola")),
-        Some(msg.to_string()),
-        t!("Parola").to_string(),
-        vec![
-            Button::new(t!("Tamam"), Kind::Primary, move |text, _, cx| {
-                let pw = text.unwrap_or_default();
-                if pw.is_empty() {
-                    return Err(t!("Parola boş olamaz").to_string());
-                }
-                set_password(&archive, Some(pw));
-                then(cx);
-                Ok(())
-            }),
-            Button::cancel(),
-        ],
-        window,
-        cx,
-    );
+    let title = format!("{} — {name}", t!("Parola"));
+    let vault = crate::archive_vault::enabled();
+    let save = Rc::new(Cell::new(false));
+    let assign = Rc::new(Cell::new(0usize));
+    let (save_on, assign_to) = (save.clone(), assign.clone());
+    let buttons = vec![
+        Button::new(t!("Tamam"), Kind::Primary, move |text, _, cx| {
+            let pw = text.unwrap_or_default();
+            if pw.is_empty() {
+                return Err(t!("Parola boş olamaz").to_string());
+            }
+            set_password(&archive, Some(pw.clone()));
+            if vault && save_on.get() {
+                // kept only once it has opened the archive (checked in the background): a wrong password is never saved. The
+                // route asks the disk, so it is worked out there too.
+                let (archive, choice, label) = (archive.clone(), assign_to.get(), name.clone());
+                std::thread::spawn(move || {
+                    let route = route_for(&archive, choice);
+                    let file = if archive.exists() { archive.clone() } else { member_file(&archive).unwrap_or_else(|| archive.clone()) };
+                    crate::archive_vault::save_after_check(file, pw, label, route);
+                });
+            }
+            then(cx);
+            Ok(())
+        }),
+        Button::cancel(),
+    ];
+    if !vault {
+        crate::prompt::show_secret(title, Some(msg.to_string()), t!("Parola").to_string(), buttons, window, cx);
+        return;
+    }
+    let items = crate::archive_vault::labels().into_iter().map(|(id, label)| (label.into(), id)).collect::<Vec<_>>();
+    let fill = (!items.is_empty()).then(|| Fill { label: t!("Saved passwords").into(), items, value_of: Rc::new(crate::archive_vault::password_of) });
+    let checks = vec![Check { label: t!("Save in the vault").into(), note: "".into(), on: save }];
+    let choices = vec![Choice { label: t!("Assign to").into(), options: vec![t!("Yok").into(), t!("This file").into(), t!("This folder").into()], selected: assign }];
+    crate::prompt::show_secret_with(title, Some(msg.to_string()), t!("Parola").to_string(), fill, choices, checks, buttons, window, cx);
 }
 
 /// Whether some component of `p` is named like an archive (no disk access, except the first bytes of a `.001` file: use
@@ -1536,6 +1573,20 @@ mod tests {
         assert_eq!(password_gate(&zip), Some(false));
         assert!(needs_password_now(&zip));
         done(&base, &[&zip]);
+    }
+
+    #[test]
+    fn the_route_choice_maps_to_a_route() {
+        use crate::archive_vault::{Route, RouteKind};
+        let (base, zip) = locked_zip("route", "p.zip", "x");
+        assert_eq!(route_for(&zip, 0), None);
+        assert_eq!(route_for(&zip, 1), Some(Route { path: zip.clone(), kind: RouteKind::File }));
+        assert_eq!(route_for(&zip, 2), Some(Route { path: base.clone(), kind: RouteKind::Folder }));
+        // an archive inside another: the route is the outer archive on the disk, or its folder
+        let nested = zip.join("in.7z");
+        assert_eq!(route_for(&nested, 1), Some(Route { path: zip.clone(), kind: RouteKind::File }));
+        assert_eq!(route_for(&nested, 2), Some(Route { path: base.clone(), kind: RouteKind::Folder }));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
