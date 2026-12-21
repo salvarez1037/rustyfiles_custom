@@ -155,6 +155,8 @@ pub enum State {
     UpToDate,
     /// Found by a check that was not to download it (auto-download is off): the About page offers to download it.
     Available(String),
+    /// Personal build: a newer release exists on GitHub. Only shown, never downloaded or installed (`notice_only_check`).
+    Notice(String),
     /// Version and percent downloaded.
     Downloading(String, u8),
     /// The delta packages have arrived and the full package is being built from them: no percent
@@ -332,6 +334,9 @@ pub fn is_beta(version: &str) -> bool {
 }
 
 fn manager() -> Option<UpdateManager> {
+    // Personal build: auto-update is off, so the official releases never replace this customized copy. With no manager the app
+    // treats itself as not installed: no update check, no download, nothing applied at start or restart.
+    if true { return None; }
     // a beta or nightly copy follows at least its own channel (`UpdateChannel::effective`); pre-releases are asked for
     // whenever the channel is not Stable, and the feed is then narrowed to the channel's own releases
     let channel = update_channel().effective(env!("CARGO_PKG_VERSION"));
@@ -471,7 +476,7 @@ fn check_with(download: bool, quiet: bool) {
         return;
     }
     let Some(um) = manager() else {
-        set(State::NotInstalled);
+        notice_only_check(quiet);
         return;
     };
     // An update downloaded earlier waits for the restart. The feed is asked anyway: a newer release may have come out since, and
@@ -543,6 +548,64 @@ fn check_with(download: bool, quiet: bool) {
             }
         }
     }
+}
+
+/// Personal build: asks GitHub for the newest release on this copy's channel and only reports it (`State::Notice`). Nothing is
+/// downloaded or installed: an update means pulling the new source and rebuilding, which keeps local changes.
+/// Blocking: call off the UI thread (it is, like every `check`).
+fn notice_only_check(quiet: bool) {
+    if let Some(left) = rate_limit_left(*RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()), std::time::Instant::now()) {
+        if !quiet {
+            set(State::Failed(format!("GitHub rate limit reached. Try again in about {} minutes.", left.as_secs().div_ceil(60))));
+        }
+        return;
+    }
+    if !quiet {
+        set(State::Checking);
+    }
+    let current = env!("CARGO_PKG_VERSION");
+    let prereleases = update_channel().effective(current) != crate::settings::UpdateChannel::Stable;
+    let asked = within(CHECK_TIMEOUT, move || -> Result<Option<String>, String> {
+        let mut resp = crate::addons::agent()
+            .get("https://api.github.com/repos/gelenmedya/rustyfiles/releases?per_page=15")
+            .header("User-Agent", "rustyfiles")
+            .header("Accept", "application/vnd.github+json")
+            .call()
+            .map_err(|e| e.to_string())?;
+        let status = resp.status().as_u16();
+        let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+        if status != 200 {
+            return Err(if status == 403 || status == 429 { "rate limit".into() } else { format!("GitHub answered {status}") });
+        }
+        Ok(newest_release(&body, prereleases))
+    });
+    match asked {
+        Some(Ok(Some(tag))) if newer_than_waiting(&tag, current) => {
+            *RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            set(State::Notice(tag.trim_start_matches('v').to_string()));
+        }
+        Some(Ok(_)) => set(State::UpToDate),
+        Some(Err(e)) => {
+            if is_rate_limit(&e) {
+                *RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
+            }
+            if !quiet {
+                set(State::Failed(e));
+            }
+        }
+        None if !quiet => set(State::Failed("GitHub did not answer within 20 seconds; check the connection".into())),
+        None => {}
+    }
+}
+
+/// The tag of the newest published release in GitHub's release list, pre-releases only when asked for. Pure.
+fn newest_release(json: &str, prereleases: bool) -> Option<String> {
+    let list: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
+    list.iter()
+        .filter(|r| !r["draft"].as_bool().unwrap_or(false))
+        .filter(|r| prereleases || !r["prerelease"].as_bool().unwrap_or(false))
+        .filter_map(|r| r["tag_name"].as_str().map(str::to_string))
+        .reduce(|best, t| if newer_than_waiting(&t, &best) { t } else { best })
 }
 
 /// Downloads the update a check found and left (`State::Available`), or looks again and downloads when there is none kept.
@@ -1170,6 +1233,18 @@ mod important_tests {
 #[cfg(test)]
 mod waiting_tests {
     use super::newer_than_waiting;
+
+    /// The notice picks the newest published release, skipping drafts, and pre-releases unless the channel takes them.
+    #[test]
+    fn the_notice_picks_the_newest_release_of_the_channel() {
+        let json = r#"[{"tag_name":"v1.4.0-beta.1","prerelease":true,"draft":false},
+                       {"tag_name":"v1.5.0","prerelease":false,"draft":true},
+                       {"tag_name":"v1.3.3","prerelease":false,"draft":false},
+                       {"tag_name":"v1.3.2","prerelease":false,"draft":false}]"#;
+        assert_eq!(super::newest_release(json, false).as_deref(), Some("v1.3.3"));
+        assert_eq!(super::newest_release(json, true).as_deref(), Some("v1.4.0-beta.1"));
+        assert_eq!(super::newest_release("not json", true), None);
+    }
 
     /// A release that came out after an update was downloaded replaces it; the same or an older one does not (the user, 2026-12-08).
     #[test]

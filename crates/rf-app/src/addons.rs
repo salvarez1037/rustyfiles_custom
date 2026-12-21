@@ -471,7 +471,7 @@ pub fn newer(a: &str, b: &str) -> bool {
 /// again for the rest when it runs out ([`download`]).
 const BODY_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     agent_with(BODY_LIMIT)
 }
 

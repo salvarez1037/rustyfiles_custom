@@ -7026,6 +7026,7 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
         State::Checking => t!("Denetleniyor…").to_string(),
         State::UpToDate => t!("rustyfiles güncel.").to_string(),
         State::Available(v) => format!("{} {v}", t!("Yeni sürüm var:")),
+        State::Notice(v) => format!("New version available: {v}. Not installed automatically: pull the source and rebuild."),
         // (the percent sign where the language puts it: issue 1114, "%85" in a language that writes "85%")
         State::Downloading(v, pct) => format!("{} {v} · {}", t!("İndiriliyor:"), crate::i18n::pct(*pct as f32)),
         State::Preparing(v) => format!("{} {v}", t!("Hazırlanıyor:")),
@@ -7068,6 +7069,15 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
                 download_update_now(cx);
                 window.refresh();
             }))
+            .into_any_element(),
+        // personal build: look again or read the release notes, never a download
+        State::Notice(_) => h_flex()
+            .gap_2()
+            .child(button("upd-again", p, t!("Yeniden denetle"), |window, cx| {
+                check_updates_now(cx);
+                window.refresh();
+            }))
+            .child(button("upd-web", p, t!("Sürümler sayfası"), |_, _| open_url(RELEASES_URL)))
             .into_any_element(),
         State::Checking | State::Downloading(..) | State::Preparing(_) => div().into_any_element(),
         _ => button("upd-check", p, t!("Güncellemeleri denetle"), |window, cx| {
