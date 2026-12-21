@@ -58,6 +58,7 @@ mod archive_dialog;
 mod new_folders;
 mod tc_confirm;
 mod archive_view;
+mod archive_vault;
 mod bookmarks;
 mod bulk_rename;
 mod calc;
