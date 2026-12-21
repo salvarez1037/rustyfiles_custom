@@ -869,8 +869,13 @@ fn archive_vault_rows(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             t!("The vault file could not be read (another user or computer, or damaged). It was left untouched."),
             None,
             button("vault-start-over", p, t!("Start over"), |_, cx| {
-                vault::start_over();
-                cx.refresh_windows();
+                // (the file is renamed on the disk: not on the interface thread)
+                let work = cx.background_spawn(async { vault::start_over() });
+                cx.spawn(async move |cx| {
+                    work.await;
+                    cx.update(|cx| cx.refresh_windows());
+                })
+                .detach();
             }),
         )];
     }

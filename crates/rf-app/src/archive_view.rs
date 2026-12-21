@@ -191,10 +191,23 @@ pub fn password_gate(archive: &Path) -> Option<bool> {
 /// not tried again by itself until the vault changes (the password box says it failed, and the user picks or types another).
 static ROUTED_FAILED: Mutex<Option<HashMap<PathBuf, u64>>> = Mutex::new(None);
 
+/// The path the user sees for `archive`: for the copy of an archive inside another (issue 2973) its place inside the outer one
+/// (`outer.zip\inner.zip`), else `archive` itself. The vault's routes are about the paths the user sees: browsing asks with the copy
+/// in the temp folder, extracting with the place, and both must answer to the same route.
+fn shown_path(archive: &Path) -> PathBuf {
+    NESTED_COPIES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.iter().find(|(_, real)| real.as_path() == archive).map(|((outer, _, inner), _)| outer.join(inner)))
+        .unwrap_or_else(|| archive.to_path_buf())
+}
+
 /// Whether the password assigned to `archive`'s path in the vault was tried and did not open it.
 pub fn routed_failed(archive: &Path) -> bool {
     let g = crate::archive_vault::generation();
-    ROUTED_FAILED.lock().unwrap().as_ref().and_then(|m| m.get(archive)).is_some_and(|&at| at == g)
+    let shown = shown_path(archive);
+    ROUTED_FAILED.lock().unwrap().as_ref().and_then(|m| m.get(&shown)).is_some_and(|&at| at == g)
 }
 
 /// Tries the one password the vault assigns to `archive`'s path (never the vault's other passwords: the user's choice), checked on
@@ -204,12 +217,13 @@ fn try_routed(archive: &Path, file: &Path) -> bool {
     if !crate::archive_vault::enabled() || routed_failed(archive) {
         return false;
     }
-    let Some(pw) = crate::archive_vault::routed_password(archive) else { return false };
+    let shown = shown_path(archive);
+    let Some(pw) = crate::archive_vault::routed_password(&shown) else { return false };
     let opts = rf_archive::Options { password: Some(pw.clone()), ..Default::default() };
     match rf_archive::check_password(file, &opts) {
         Err(e) if password_problem(&e).is_some() => {
             let g = crate::archive_vault::generation();
-            ROUTED_FAILED.lock().unwrap().get_or_insert_with(HashMap::new).insert(archive.to_path_buf(), g);
+            ROUTED_FAILED.lock().unwrap().get_or_insert_with(HashMap::new).insert(shown, g);
             false
         }
         _ => {
@@ -412,13 +426,17 @@ pub fn delete_inside(cx: &mut gpui_kit::App, archive: PathBuf, inners: Vec<Strin
 }
 
 /// The password box's "Assign to" choice as a vault route: 0 none, 1 this archive, 2 its folder. An archive inside another is
-/// routed by the outer archive on the disk (the inner one has no path of its own once the outer one is closed). Disk access.
+/// "this archive" by its place inside the outer one (`outer.zip\inner.zip`: not the outer archive, which may have a password of its
+/// own), and its folder is the outer archive's folder on the disk, which holds that place too. Disk access.
 pub(crate) fn route_for(archive: &Path, choice: usize) -> Option<crate::archive_vault::Route> {
     use crate::archive_vault::{Route, RouteKind};
-    let disk = split(archive).map(|(a, _)| a).unwrap_or_else(|| archive.to_path_buf());
+    let shown = shown_path(archive);
     match choice {
-        1 => Some(Route { path: disk, kind: RouteKind::File }),
-        2 => Some(Route { path: disk.parent()?.to_path_buf(), kind: RouteKind::Folder }),
+        1 => Some(Route { path: shown, kind: RouteKind::File }),
+        2 => {
+            let disk = split(&shown).map(|(a, _)| a).unwrap_or_else(|| shown.clone());
+            Some(Route { path: disk.parent()?.to_path_buf(), kind: RouteKind::Folder })
+        }
         _ => None,
     }
 }
@@ -1582,11 +1600,30 @@ mod tests {
         assert_eq!(route_for(&zip, 0), None);
         assert_eq!(route_for(&zip, 1), Some(Route { path: zip.clone(), kind: RouteKind::File }));
         assert_eq!(route_for(&zip, 2), Some(Route { path: base.clone(), kind: RouteKind::Folder }));
-        // an archive inside another: the route is the outer archive on the disk, or its folder
+        // an archive inside another: "this file" is the path the user sees inside the outer archive (the outer archive may have a
+        // password of its own); "this folder" is the outer archive's folder, which holds that path too
         let nested = zip.join("in.7z");
-        assert_eq!(route_for(&nested, 1), Some(Route { path: zip.clone(), kind: RouteKind::File }));
+        assert_eq!(route_for(&nested, 1), Some(Route { path: nested.clone(), kind: RouteKind::File }));
         assert_eq!(route_for(&nested, 2), Some(Route { path: base.clone(), kind: RouteKind::Folder }));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_nested_archive_answers_to_its_own_file_route_when_extracted_and_browsed() {
+        let _g = crate::archive_vault::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, inner) = locked_zip("nestfile", "inner.zip", "x");
+        let outer = base.join("outer.zip");
+        rf_archive::compress(&[inner.clone()], &outer, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
+        let member = outer.join("inner.zip");
+        crate::archive_vault::set_for_test(Some(vault_with("x", file_route(&member))));
+        // extracting asks by the member's path
+        assert!(!needs_password_now(&member));
+        set_password(&member, None);
+        // browsing asks by the copy taken out of the outer archive: it answers to the member's route, and "this file" is the member
+        let copy = member_file(&member).unwrap();
+        assert_eq!(password_gate(&copy), None);
+        assert_eq!(route_for(&copy, 1), Some(crate::archive_vault::Route { path: member.clone(), kind: crate::archive_vault::RouteKind::File }));
+        done(&base, &[&member, &copy, &outer]);
     }
 
     #[test]

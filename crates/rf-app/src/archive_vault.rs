@@ -94,13 +94,21 @@ impl Vault {
                 self.entries.len() - 1
             }
         };
-        let e = &mut self.entries[ix];
         if let Some(r) = route {
-            if !e.routes.iter().any(|x| x.kind == r.kind && norm(&x.path) == norm(&r.path)) {
+            // a path answers to one password: assigning it again (after the old one stopped working) takes it from the old one, or
+            // the old one would keep winning and keep failing
+            let same = |x: &Route| x.kind == r.kind && norm(&x.path) == norm(&r.path);
+            for (i, other) in self.entries.iter_mut().enumerate() {
+                if i != ix {
+                    other.routes.retain(|x| !same(x));
+                }
+            }
+            let e = &mut self.entries[ix];
+            if !e.routes.iter().any(same) {
                 e.routes.push(r);
             }
         }
-        e.id
+        self.entries[ix].id
     }
 
     pub fn remove(&mut self, id: u64) {
@@ -323,17 +331,36 @@ pub(crate) fn save_after_check(archive: PathBuf, password: String, label: String
     });
 }
 
-/// For an unreadable file: puts it aside as `.bak` and starts an empty vault.
-pub(crate) fn start_over() {
-    let mut s = state();
-    if !s.enabled || !s.unreadable {
-        return;
+/// Renames `path` to the first free `.bak`, `.bak2`, `.bak3`… beside it: a file set aside earlier is never written over (Windows'
+/// rename replaces an existing file). Returns the new name.
+pub(crate) fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut n = 1;
+    loop {
+        let bak = path.with_file_name(if n == 1 { format!("{name}.bak") } else { format!("{name}.bak{n}") });
+        if !bak.exists() {
+            std::fs::rename(path, &bak)?;
+            return Ok(bak);
+        }
+        n += 1;
     }
-    if let Some(f) = file() {
-        if f.exists() && std::fs::rename(&f, f.with_extension("bin.bak")).is_err() {
+}
+
+/// For an unreadable file: puts it aside (see [`set_aside`]) and starts an empty vault. Disk access: call it off the interface
+/// thread. The state's lock is not held while the disk is asked.
+pub(crate) fn start_over() {
+    {
+        let s = state();
+        if !s.enabled || !s.unreadable {
             return;
         }
     }
+    if let Some(f) = file() {
+        if f.exists() && set_aside(&f).is_err() {
+            return;
+        }
+    }
+    let mut s = state();
     s.unreadable = false;
     s.vault = Some(Vault::default());
     s.generation += 1;
@@ -420,6 +447,30 @@ mod tests {
         assert_eq!(v.entries.len(), 1);
         assert_eq!(v.entries[0].routes.len(), 2);
         assert_eq!(v.entries[0].label, "uno", "a known password keeps its label");
+    }
+
+    #[test]
+    fn assigning_a_route_takes_it_from_the_password_that_had_it() {
+        let mut v = Vault::default();
+        v.remember("vieja", "a.zip", Some(file(r"C:\a.zip")));
+        v.remember("nueva", "a.zip", Some(file(r"c:/A.ZIP")));
+        assert_eq!(routed_pw(&v, r"C:\a.zip").as_deref(), Some("nueva"));
+        assert!(v.entries.iter().find(|e| e.password == "vieja").unwrap().routes.is_empty());
+    }
+
+    #[test]
+    fn setting_aside_never_replaces_an_earlier_copy() {
+        let base = temp("aside");
+        let path = base.join("archive-passwords.bin");
+        std::fs::write(&path, b"uno").unwrap();
+        let first = set_aside(&path).unwrap();
+        std::fs::write(&path, b"dos").unwrap();
+        let second = set_aside(&path).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), b"uno");
+        assert_eq!(std::fs::read(&second).unwrap(), b"dos");
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
