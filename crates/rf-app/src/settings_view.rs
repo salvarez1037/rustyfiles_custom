@@ -856,6 +856,76 @@ fn icon_variant_dropdown(p: &Palette) -> Option<AnyElement> {
     }))
 }
 
+/// The archive password vault's saved passwords under its switch: one row each (Edit, Delete), then Add and Delete all. The list
+/// is the vault in memory; it is read from disk in the background when the vault is turned on, so the page asks to be drawn again
+/// until it is there. Every change is made in memory at once (the file is written in the background), so a redraw shows it.
+#[cfg(windows)]
+fn archive_vault_rows(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
+    use crate::archive_vault as vault;
+    if vault::unreadable() {
+        return vec![card(
+            p,
+            L::TriangleAlert,
+            t!("The vault file could not be read (another user or computer, or damaged). It was left untouched."),
+            None,
+            button("vault-start-over", p, t!("Start over"), |_, cx| {
+                vault::start_over();
+                cx.refresh_windows();
+            }),
+        )];
+    }
+    let Some(v) = vault::snapshot() else {
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+            cx.update(|cx| cx.refresh_windows());
+        })
+        .detach();
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for e in &v.entries {
+        let id = e.id;
+        let paths = t!("{n} paths").replace("{n}", &e.routes.len().to_string());
+        let controls = h_flex()
+            .gap_2()
+            .child(button(("vault-edit", id as usize), p, t!("Edit"), move |window, cx| crate::archive_vault_view::edit_entry(Some(id), window, cx)))
+            .child(button(("vault-del", id as usize), p, t!("Sil"), move |window, cx| {
+                let rx = crate::prompt::ask(t!("Sil"), t!("Delete this saved password?").to_string(), window, cx);
+                cx.spawn(async move |cx| {
+                    if rx.await.unwrap_or(false) {
+                        cx.update(|cx| {
+                            vault::change(|v| v.remove(id));
+                            cx.refresh_windows();
+                        });
+                    }
+                })
+                .detach();
+            }))
+            .into_any_element();
+        rows.push(card(p, L::Lock, &e.label, Some(&paths), controls));
+    }
+    let controls = h_flex()
+        .gap_2()
+        .child(button("vault-add", p, t!("Add password"), |window, cx| crate::archive_vault_view::edit_entry(None, window, cx)))
+        .when(!v.entries.is_empty(), |d| {
+            d.child(button("vault-clear", p, t!("Delete all"), |window, cx| {
+                let rx = crate::prompt::ask(t!("Delete all"), t!("Delete all saved archive passwords? This cannot be undone.").to_string(), window, cx);
+                cx.spawn(async move |cx| {
+                    if rx.await.unwrap_or(false) {
+                        cx.update(|cx| {
+                            vault::clear_all();
+                            cx.refresh_windows();
+                        });
+                    }
+                })
+                .detach();
+            }))
+        })
+        .into_any_element();
+    rows.push(card(p, L::Lock, t!("Saved archive passwords"), None, controls));
+    rows
+}
+
 pub(crate) fn button(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
     div()
         .id(id)
@@ -5243,6 +5313,10 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Only the password assigned to a file or folder is used by itself; the others are picked in the password box")),
         sw("archive-pw-vault", p, s.archive_password_vault, |s, v| s.archive_password_vault = v),
     ));
+    #[cfg(windows)]
+    if s.archive_password_vault {
+        v.extend(archive_vault_rows(p, cx));
+    }
     {
         use crate::settings::QuickCompress as Q;
         let mut options = vec![(Q::Menu, t!("Yalnızca menüyü aç").to_string()), (Q::Zip, "ZIP".into()), (Q::SevenZ, "7z".into()), (Q::TarZst, "tar.zst".into()), (Q::TarGz, "tar.gz".into()), (Q::Tar, "tar".into())];
