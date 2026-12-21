@@ -175,7 +175,8 @@ pub fn password_gate(archive: &Path) -> Option<bool> {
     }
     let opts = options(archive);
     if opts.password.is_none() {
-        return Some(false);
+        // the vault's password for this path, checked here, opens it without asking
+        return if try_routed(archive, archive) { None } else { Some(false) };
     }
     match rf_archive::check_password(archive, &opts) {
         Err(e) if password_problem(&e).is_some() => {
@@ -183,6 +184,38 @@ pub fn password_gate(archive: &Path) -> Option<bool> {
             Some(true)
         }
         _ => None,
+    }
+}
+
+/// The archives whose password assigned in the vault did not open them, with the vault's generation then: the same password is
+/// not tried again by itself until the vault changes (the password box says it failed, and the user picks or types another).
+static ROUTED_FAILED: Mutex<Option<HashMap<PathBuf, u64>>> = Mutex::new(None);
+
+/// Whether the password assigned to `archive`'s path in the vault was tried and did not open it.
+pub fn routed_failed(archive: &Path) -> bool {
+    let g = crate::archive_vault::generation();
+    ROUTED_FAILED.lock().unwrap().as_ref().and_then(|m| m.get(archive)).is_some_and(|&at| at == g)
+}
+
+/// Tries the one password the vault assigns to `archive`'s path (never the vault's other passwords: the user's choice), checked on
+/// `file` (the archive itself, or the copy of an archive inside another). `true`: it opens the archive and is now remembered for
+/// it. Disk access.
+fn try_routed(archive: &Path, file: &Path) -> bool {
+    if !crate::archive_vault::enabled() || routed_failed(archive) {
+        return false;
+    }
+    let Some(pw) = crate::archive_vault::routed_password(archive) else { return false };
+    let opts = rf_archive::Options { password: Some(pw.clone()), ..Default::default() };
+    match rf_archive::check_password(file, &opts) {
+        Err(e) if password_problem(&e).is_some() => {
+            let g = crate::archive_vault::generation();
+            ROUTED_FAILED.lock().unwrap().get_or_insert_with(HashMap::new).insert(archive.to_path_buf(), g);
+            false
+        }
+        _ => {
+            set_password(archive, Some(pw));
+            true
+        }
     }
 }
 
@@ -211,8 +244,10 @@ pub fn needs_password_now(archive: &Path) -> bool {
         return false;
     }
     let real = if archive.exists() { None } else { member_file(archive) };
-    let archive = real.as_deref().unwrap_or(archive);
-    options(archive).password.is_none() && rf_archive::needs_password(archive).unwrap_or(false)
+    let file = real.as_deref().unwrap_or(archive);
+    // the vault's route is looked up by the path the user sees (an archive inside another answers to the outer one's folder),
+    // the password checked on the file itself
+    options(file).password.is_none() && rf_archive::needs_password(file).unwrap_or(false) && !try_routed(archive, file)
 }
 
 /// An operation of ours is rewriting `archive` right now (how many: a paste and a delete of one archive can run at once). A change
@@ -1427,5 +1462,92 @@ mod tests {
 
         // restore default for other tests in the same process
         set_remember_passwords(true);
+    }
+
+    /// A folder with `name`, a zip locked with `pw` inside a fresh temp folder.
+    fn locked_zip(tag: &str, name: &str, pw: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("rf-av-vault-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let one = base.join("bir.txt");
+        std::fs::write(&one, b"1").unwrap();
+        let zip = base.join(name);
+        let opts = rf_archive::CompressOptions { password: Some(pw.into()), ..Default::default() };
+        rf_archive::compress_with(&[one], &zip, rf_archive::Format::Zip, 5, &opts, &mut |_| {}, &|| false).unwrap();
+        (base, zip)
+    }
+
+    fn vault_with(pw: &str, route: crate::archive_vault::Route) -> crate::archive_vault::Vault {
+        let mut v = crate::archive_vault::Vault::default();
+        v.remember(pw, "l", Some(route));
+        v
+    }
+
+    fn file_route(p: &Path) -> crate::archive_vault::Route {
+        crate::archive_vault::Route { path: p.to_path_buf(), kind: crate::archive_vault::RouteKind::File }
+    }
+
+    fn done(base: &Path, archives: &[&Path]) {
+        crate::archive_vault::set_for_test(None);
+        for a in archives {
+            set_password(a, None);
+            forget(a);
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn the_routed_password_opens_the_archive_by_itself() {
+        let _g = crate::archive_vault::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, zip) = locked_zip("ok", "p.zip", "x");
+        crate::archive_vault::set_for_test(Some(vault_with("x", file_route(&zip))));
+        assert_eq!(password_gate(&zip), None);
+        assert!(!routed_failed(&zip));
+        done(&base, &[&zip]);
+    }
+
+    #[test]
+    fn a_wrong_routed_password_is_tried_once() {
+        let _g = crate::archive_vault::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, zip) = locked_zip("bad", "p.zip", "x");
+        crate::archive_vault::set_for_test(Some(vault_with("y", file_route(&zip))));
+        assert_eq!(password_gate(&zip), Some(false));
+        assert!(routed_failed(&zip));
+        assert_eq!(options(&zip).password, None, "the wrong password is not kept");
+        assert_eq!(password_gate(&zip), Some(false));
+        assert!(routed_failed(&zip), "still marked: not tried again while the vault is the same");
+        done(&base, &[&zip]);
+    }
+
+    #[test]
+    fn the_routed_password_also_serves_extraction() {
+        let _g = crate::archive_vault::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, zip) = locked_zip("ex", "p.zip", "x");
+        crate::archive_vault::set_for_test(Some(vault_with("x", file_route(&zip))));
+        assert!(!needs_password_now(&zip));
+        done(&base, &[&zip]);
+    }
+
+    #[test]
+    fn nothing_routed_asks_as_before() {
+        let _g = crate::archive_vault::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, zip) = locked_zip("none", "p.zip", "x");
+        crate::archive_vault::set_for_test(Some(crate::archive_vault::Vault::default()));
+        assert_eq!(password_gate(&zip), Some(false));
+        assert!(needs_password_now(&zip));
+        done(&base, &[&zip]);
+    }
+
+    #[test]
+    fn a_nested_archive_answers_to_the_outer_archives_route() {
+        let _g = crate::archive_vault::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, inner) = locked_zip("nest", "inner.zip", "x");
+        let outer = base.join("outer.zip");
+        rf_archive::compress(&[inner.clone()], &outer, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
+        let route = crate::archive_vault::Route { path: base.clone(), kind: crate::archive_vault::RouteKind::Folder };
+        crate::archive_vault::set_for_test(Some(vault_with("x", route)));
+        let member = outer.join("inner.zip");
+        assert!(!needs_password_now(&member));
+        done(&base, &[&member, &outer]);
     }
 }
