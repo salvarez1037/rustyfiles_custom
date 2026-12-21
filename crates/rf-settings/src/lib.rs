@@ -1906,6 +1906,9 @@ pub struct Settings {
     pub browse_archives: bool,
     /// Keep passwords entered for encrypted archives in memory for the current session (on by default, issue 3484).
     pub archive_remember_passwords: bool,
+    /// Keep archive passwords on disk in a vault encrypted for the Windows user (DPAPI); only the one assigned to an archive's
+    /// path is used by itself, the others are picked in the password box. Off by default: passwords on disk are the user's call.
+    pub archive_password_vault: bool,
     /// Where an archive opened like a folder goes (Discord, 2026-11-20: "an option/toggle to make zips open separately from the
     /// normal window").
     pub archives_open_in: ArchiveOpen,
@@ -2717,6 +2720,7 @@ impl Default for Settings {
             address_real_names: false,
             browse_archives: true,
             archive_remember_passwords: true,
+            archive_password_vault: false,
             quick_compress: QuickCompress::Zip,
             archive_choices: ArchiveChoices::default(),
             quick_extract: QuickExtract::Named,

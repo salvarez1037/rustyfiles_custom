@@ -95,6 +95,7 @@ impl SettingsExt for Settings {
         TILE_NAME_LINES.store(self.tile_name_lines.clamp(2, 4), Ordering::Relaxed);
         TILE_SIZE_LINE.store(self.tile_size_line, Ordering::Relaxed);
         crate::archive_view::set_remember_passwords(self.archive_remember_passwords);
+        crate::archive_vault::set_enabled(self.archive_password_vault);
         crate::places::RECENT_ARRIVALS.store(self.recent_arrivals, Ordering::Relaxed);
         rf_win::dnd::set_plain_drag(match self.plain_drag {
             PlainDrag::Auto => 0,

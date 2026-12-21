@@ -473,6 +473,11 @@ mod tests {
     }
 
     #[test]
+    fn the_archive_vault_starts_off() {
+        assert!(!crate::settings::Settings::default().archive_password_vault);
+    }
+
+    #[test]
     fn nothing_is_saved_once_the_vault_is_off() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_for_test(Some(Vault::default()));

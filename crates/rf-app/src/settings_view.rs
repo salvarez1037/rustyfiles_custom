@@ -5234,6 +5234,15 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Kapalıyken parola bellekte tutulmaz ve her işlemde yeniden sorulur")),
         sw("archive-remember-pw", p, s.archive_remember_passwords, |s, v| s.archive_remember_passwords = v),
     ));
+    // (DPAPI is Windows' own: elsewhere there is no vault to turn on)
+    #[cfg(windows)]
+    v.push(card(
+        p,
+        L::Lock,
+        t!("Save archive passwords in an encrypted vault"),
+        Some(t!("Only the password assigned to a file or folder is used by itself; the others are picked in the password box")),
+        sw("archive-pw-vault", p, s.archive_password_vault, |s, v| s.archive_password_vault = v),
+    ));
     {
         use crate::settings::QuickCompress as Q;
         let mut options = vec![(Q::Menu, t!("Yalnızca menüyü aç").to_string()), (Q::Zip, "ZIP".into()), (Q::SevenZ, "7z".into()), (Q::TarZst, "tar.zst".into()), (Q::TarGz, "tar.gz".into()), (Q::Tar, "tar".into())];
