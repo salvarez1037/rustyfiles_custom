@@ -158,7 +158,8 @@ fn utf16(bytes: &[u8]) -> Vec<u16> {
 
 /// The GitHub edition (Velopack's install) is there: what both editions share stays.
 fn github_edition_installed(local: &Path) -> bool {
-    local.join(r"rustyfiles\current\rustyfiles.exe").is_file()
+    // (this personal build's install too: installer::PACK_ID)
+    [r"rustyfiles\current\rustyfiles.exe", r"rustyfiles-custom\current\rustyfiles.exe"].iter().any(|p| local.join(p).is_file())
 }
 
 /// The default file manager, when its folder verb names us (another copy's or another program's registration stays).

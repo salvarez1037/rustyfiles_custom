@@ -7114,7 +7114,6 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
         State::Checking => t!("Denetleniyor…").to_string(),
         State::UpToDate => t!("rustyfiles güncel.").to_string(),
         State::Available(v) => format!("{} {v}", t!("Yeni sürüm var:")),
-        State::Notice(v) => format!("New version available: {v}. Not installed automatically: pull the source and rebuild."),
         // (the percent sign where the language puts it: issue 1114, "%85" in a language that writes "85%")
         State::Downloading(v, pct) => format!("{} {v} · {}", t!("İndiriliyor:"), crate::i18n::pct(*pct as f32)),
         State::Preparing(v) => format!("{} {v}", t!("Hazırlanıyor:")),
@@ -7122,7 +7121,7 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
         State::Failed(e) => format!("{} {e}", t!("Denetlenemedi:")),
     };
     let control = match state {
-        State::NotInstalled => button("upd-web", p, t!("Sürümler sayfası"), |_, _| open_url(RELEASES_URL)),
+        State::NotInstalled => button("upd-web", p, t!("Sürümler sayfası"), |_, _| open_url(CUSTOM_RELEASES_URL)),
         // (the app's own page in the Store, Store ID 9N240DPGLG00: its updates are offered there)
         State::Store => h_flex()
             .gap_2()
@@ -7157,15 +7156,6 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
                 download_update_now(cx);
                 window.refresh();
             }))
-            .into_any_element(),
-        // personal build: look again or read the release notes, never a download
-        State::Notice(_) => h_flex()
-            .gap_2()
-            .child(button("upd-again", p, t!("Yeniden denetle"), |window, cx| {
-                check_updates_now(cx);
-                window.refresh();
-            }))
-            .child(button("upd-web", p, t!("Sürümler sayfası"), |_, _| open_url(RELEASES_URL)))
             .into_any_element(),
         State::Checking | State::Downloading(..) | State::Preparing(_) => div().into_any_element(),
         _ => button("upd-check", p, t!("Güncellemeleri denetle"), |window, cx| {
@@ -7228,6 +7218,20 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
         .into_any_element()
 }
 
+/// Personal build: what the official program's releases say. A newer one is only told, with its notes a click away; there is no
+/// button that installs it (`installer::check_official`).
+fn official_card(p: &Palette) -> AnyElement {
+    use crate::installer::Official;
+    let base = crate::installer::official_base();
+    let text = match crate::installer::official() {
+        Official::Unknown => format!("This copy is based on official version {base}."),
+        Official::Current => format!("This copy is based on official version {base}. No newer official release."),
+        Official::Newer(v) => format!("Official version {v} is out (this copy is based on {base}). It is not installed automatically."),
+        Official::Failed(e) => format!("This copy is based on official version {base}. Could not check for a newer one: {e}"),
+    };
+    card(p, L::Info, "Official rustyfiles", Some(&text), button("official-web", p, t!("Sürümler sayfası"), |_, _| open_url(RELEASES_URL)))
+}
+
 /// A soft band of light: transparent at both edges, `alpha` in the middle.
 fn glow(c: Hsla, alpha: f32) -> Div {
     let half = |from: f32, to: f32| {
@@ -7271,6 +7275,8 @@ const DISCORD_URL: &str = "https://discord.gg/rustyfiles";
 const REDDIT_URL: &str = "https://www.reddit.com/r/rustyfilesapp/";
 const ISSUES_URL: &str = "https://github.com/gelenmedya/rustyfiles/issues/new";
 const RELEASES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases";
+/// This personal build's own releases (`installer::REPO`), where its setup is downloaded.
+const CUSTOM_RELEASES_URL: &str = "https://github.com/salvarez1037/rustyfiles_custom/releases";
 
 /// The About page's top: the logo beside the name (the brand wordmark, as on rustyfiles.com and the speed test card), drawn once per
 /// theme at twice its size so it stays sharp up to 200 % scaling.
@@ -7313,27 +7319,7 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("Arka planda denetlenir ve indirilir; bir sonraki açılışta uygulanır.")),
             sw("auto-upd", p, s.auto_update, |s, v| s.auto_update = v),
         ),
-        card(
-            p,
-            L::Sparkles,
-            t!("Güncelleme kanalı"),
-            Some(if crate::installer::is_beta(env!("CARGO_PKG_VERSION")) && s.beta_updates == crate::settings::UpdateChannel::Stable {
-                t!("Bu kopya bir test sürümüdür: kanal Kararlı olsa da kendi kanalının sonraki sürümlerini alır, kararlı sürüm çıkınca ona geçer.")
-            } else {
-                t!("Kararlı yalnızca yayınlanan sürümleri alır. Canary yayın öncesi betaları da alır. Nightly ana daldan günlük yapıları da alır, bozulabilir.")
-            }),
-            dropdown(
-                "update-channel",
-                p,
-                s.beta_updates,
-                vec![
-                    (crate::settings::UpdateChannel::Stable, t!("Kararlı (Stable)").into()),
-                    (crate::settings::UpdateChannel::Canary, "Canary".into()),
-                    (crate::settings::UpdateChannel::Nightly, "Nightly".into()),
-                ],
-                |s, v| s.beta_updates = v,
-            ),
-        ),
+        // (personal build: no channel to choose, its own releases are the only ones it takes)
         ]
     };
     let mut v = vec![
@@ -7346,6 +7332,7 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(format!("rustyfiles {ver}")))),
         ),
         update_card(p, &s),
+        official_card(p),
         section(p, "GitHub"),
         link_row(p, "gh-star", L::Star, t!("GitHub'da yıldız ver"), Some(t!("rustyfiles işinize yarıyorsa başkalarının da bulmasına yardım eder.")), |_, _| open_url(REPO_URL)),
         link_row(p, "coffee", L::Coffee, t!("Geliştiriciye bir kahve ısmarla"), Some(t!("rustyfiles'ı tek başıma geliştiriyorum; her destek, devam etmeme yardım eder.")), |_, _| open_url(crate::installer::DONATE)),

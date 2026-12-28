@@ -1,0 +1,58 @@
+name: Custom release
+
+# Personal build: push a tag like custom-v1.3.3-custom.1 and this builds the program, packs it with Velopack (Setup.exe and the
+# update packages) and puts it into a DRAFT release. Installed copies do not see a draft: it is tried first, and "Publish release"
+# on GitHub is what sends it to every PC. See docs/custom-build.md.
+#
+# The official release.yml stays as it is, so that official updates merge without conflicts. It starts on "v*" tags only, which
+# this repository must not push.
+on:
+  push:
+    tags: ["custom-v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        id: v
+        shell: pwsh
+        # the version must name the official version this source is made from: 1.3.3-custom.2 is the second release from 1.3.3
+        run: |
+          $v = '${{ github.ref_name }}' -replace '^custom-v', ''
+          $base = ((Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value -split '-')[0]
+          if ($v -notmatch "^$([regex]::Escape($base))-custom\.[1-9][0-9]*$") { throw "the tag says $v, but this source is $base (expected custom-v$base-custom.N)" }
+          "version=$v" | Out-File -Append $env:GITHUB_OUTPUT
+      - name: Rust
+        # the "stable" branch, pinned to its commit, as in release.yml
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - name: Build
+        run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
+      - name: Collect files
+        # (rustyfiles-launcher.exe is not a program file: it takes the place of Velopack's stub, see scripts/vpk-sign.ps1)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory publish, launcher | Out-Null
+          $a = 'target/release'
+          Copy-Item "$a/rustyfiles.exe", "$a/directlook.exe", "$a/rustyfiles-shellguard.exe", "$a/rustyfiles-elevated.exe", "$a/rustyfiles_dialog.dll", LICENSE publish
+          Copy-Item "$a/rustyfiles-launcher.exe" launcher
+      - name: Install vpk
+        # same version as the velopack crate in crates/rf-app/Cargo.toml
+        run: dotnet tool install -g vpk --version 1.2.161
+      - name: Previous release (for delta updates)
+        continue-on-error: true
+        # (there is none before the first release: that one is packed without a delta)
+        run: vpk download github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }}
+      - name: Pack
+        # (the pack id is installer::PACK_ID: a name of its own, so that neither winget nor the official setup touches this install)
+        run: vpk pack -u rustyfiles-custom -v ${{ steps.v.outputs.version }} -p publish -e rustyfiles.exe --packTitle "rustyfiles custom" --packAuthors "${{ github.repository_owner }}" -i crates/rf-app/assets/rustyfiles.ico -s crates/rf-app/assets/splash.gif --splashProgressColor "#ff6a1a" --signParallel 1 --signTemplate "powershell -NoProfile -ExecutionPolicy Bypass -File ${{ github.workspace }}/scripts/vpk-sign.ps1 ${{ github.workspace }}/launcher/rustyfiles-launcher.exe {{file}}"
+      - name: Upload as a draft
+        # (no --publish: publishing is done by hand once the build was tried)
+        run: vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --releaseName "rustyfiles custom ${{ steps.v.outputs.version }}" --tag ${{ github.ref_name }}

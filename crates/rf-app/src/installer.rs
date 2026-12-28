@@ -12,15 +12,25 @@ use velopack::sources::{GithubSource, UpdateSource};
 use velopack::{VelopackAsset, VelopackAssetFeed};
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
-pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
+/// Personal build: the ONLY place this copy downloads and installs updates from. Never the official repository, whose releases
+/// would replace the customized copy; those are only announced ([`check_official`]).
+pub const REPO: &str = "https://github.com/salvarez1037/rustyfiles_custom";
+/// The official program this copy is a customized version of. Only read, to tell that a new version is out.
+pub const OFFICIAL_REPO: &str = "https://github.com/gelenmedya/rustyfiles";
+/// The Velopack package's name, and so the folder it is installed in (`%LOCALAPPDATA%\rustyfiles-custom`).
+///
+/// WHY NOT "rustyfiles", the official one: `winget upgrade` would take this copy for the official package and install that over it,
+/// and the official folder is also where the caches and histories lie, which the setup clears when it finds the folder there.
+/// custom-release.yml packs with the same name (a test compares them).
+pub const PACK_ID: &str = "rustyfiles-custom";
 /// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").
-pub const APP_ID: &str = "velopack.rustyfiles";
+pub const APP_ID: &str = "velopack.rustyfiles-custom";
 
 /// The id this copy's windows have on the taskbar: the portable copy's own, so that its windows neither group under the installed
 /// copy's pinned button nor start the installed copy from it (discussion 1208). Notifications keep [`APP_ID`], which is the one
 /// a shortcut is registered for.
 pub fn window_app_id() -> &'static str {
-    if rf_win::portable::data_dir().is_some() { "velopack.rustyfiles.portable" } else { APP_ID }
+    if rf_win::portable::data_dir().is_some() { "velopack.rustyfiles-custom.portable" } else { APP_ID }
 }
 
 /// Whether a process started with this first argument may apply a waiting update as it starts. Velopack does that before any code
@@ -63,8 +73,12 @@ pub fn startup() {
     VelopackApp::build()
         .set_auto_apply_on_startup(applies_update_at_start(first.as_deref(), rf_win::package::is_packaged(), pending.as_deref(), dismissed.as_deref()))
         // (an install registers nothing new by itself: what a new install may take over is asked in its first window, `ask_first_start`)
-        .on_after_install_fast_callback(|_| after_install_or_update())
+        .on_after_install_fast_callback(|_| {
+            crate::themes::write_shipped();
+            after_install_or_update();
+        })
         .on_after_update_fast_callback(|_| {
+            crate::themes::write_shipped();
             after_install_or_update();
             remember_dialogs_turned_off();
         })
@@ -155,8 +169,6 @@ pub enum State {
     UpToDate,
     /// Found by a check that was not to download it (auto-download is off): the About page offers to download it.
     Available(String),
-    /// Personal build: a newer release exists on GitHub. Only shown, never downloaded or installed (`notice_only_check`).
-    Notice(String),
     /// Version and percent downloaded.
     Downloading(String, u8),
     /// The delta packages have arrived and the full package is being built from them: no percent
@@ -300,6 +312,7 @@ pub fn set_update_channel(channel: crate::settings::UpdateChannel) {
     CHANNEL.store(n, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[allow(dead_code)] // (personal build: one channel; kept as upstream has it)
 fn update_channel() -> crate::settings::UpdateChannel {
     use crate::settings::UpdateChannel;
     match CHANNEL.load(std::sync::atomic::Ordering::Relaxed) {
@@ -309,18 +322,22 @@ fn update_channel() -> crate::settings::UpdateChannel {
     }
 }
 
-/// The GitHub source with the channel's releases kept and the rest left out. Velopack's source knows only "pre-releases or
-/// not", which cannot tell a beta from a nightly build: without this, a Canary copy would take a nightly build the day one
-/// is published. The feed's assets carry their version, so the channel's rule (`UpdateChannel::accepts`) is applied there.
-struct ChannelSource {
-    inner: GithubSource,
-    channel: crate::settings::UpdateChannel,
+/// Whether a version is one of this personal build's: "1.3.3-custom.2" is the second release made from the official 1.3.3. Pure.
+pub fn is_custom(version: &str) -> bool {
+    let v = version.trim().trim_start_matches('v').split('+').next().unwrap_or("");
+    v.split_once('-').and_then(|(_, pre)| pre.strip_prefix("custom.")).is_some_and(|n| n.parse::<u32>().is_ok())
 }
 
-impl UpdateSource for ChannelSource {
+/// The GitHub source with this build's own releases kept and the rest left out: a second lock beside [`REPO`], so that an official
+/// package that ever got into a release there would still not be installed.
+struct CustomSource {
+    inner: GithubSource,
+}
+
+impl UpdateSource for CustomSource {
     fn get_release_feed(&self, channel: &str, app: &velopack::bundle::Manifest, staged_user_id: &str) -> Result<VelopackAssetFeed, velopack::Error> {
         let mut feed = self.inner.get_release_feed(channel, app, staged_user_id)?;
-        feed.Assets.retain(|a| self.channel.accepts(&a.Version));
+        feed.Assets.retain(|a| is_custom(&a.Version));
         Ok(feed)
     }
     fn download_release_entry(&self, asset: &VelopackAsset, local_file: &Path, progress_sender: Option<std::sync::mpsc::Sender<i16>>) -> Result<(), velopack::Error> {
@@ -329,19 +346,17 @@ impl UpdateSource for ChannelSource {
 }
 
 /// Whether a version is a beta: it has a pre-release part ("0.7.0-beta.1"; build metadata after a plus does not count). Pure.
+#[allow(dead_code)] // (personal build: only the tests ask; kept as upstream has it)
 pub fn is_beta(version: &str) -> bool {
     version.split('+').next().unwrap_or("").contains('-')
 }
 
 fn manager() -> Option<UpdateManager> {
-    // Personal build: auto-update is off, so the official releases never replace this customized copy. With no manager the app
-    // treats itself as not installed: no update check, no download, nothing applied at start or restart.
-    if true { return None; }
-    // a beta or nightly copy follows at least its own channel (`UpdateChannel::effective`); pre-releases are asked for
-    // whenever the channel is not Stable, and the feed is then narrowed to the channel's own releases
-    let channel = update_channel().effective(env!("CARGO_PKG_VERSION"));
-    let prereleases = channel != crate::settings::UpdateChannel::Stable;
-    UpdateManager::new(ChannelSource { inner: GithubSource::new(REPO, None, prereleases), channel }, None, None).ok()
+    // Personal build: its own releases only, whatever the channel setting says (there is one channel). A release marked as a
+    // pre-release on GitHub is left out, like a draft: one that is being tried reaches nobody until it is published.
+    // (an official copy that somehow ran this program is no install of ours: nothing is updated there)
+    let um = UpdateManager::new(CustomSource { inner: GithubSource::new(REPO, None, false) }, None, None).ok()?;
+    (um.get_app_id() == PACK_ID).then_some(um)
 }
 
 /// This build's version (Velopack's when installed, else the crate's). Read once.
@@ -403,13 +418,15 @@ fn within<T: Send + 'static>(timeout: std::time::Duration, f: impl FnOnce() -> T
 /// found whatever "Download updates automatically" said. With that switch off a check now only looks. Blocking: call off the UI
 /// thread.
 pub fn check(download: bool) {
-    check_with(download, false)
+    check_with(download, false);
+    check_official();
 }
 
 /// [`check`] from the background checks: an update that waits for the restart stays shown as ready while the feed is asked (the
 /// status bar's restart button does not blink away every two hours).
 pub fn check_quietly(download: bool) {
-    check_with(download, true)
+    check_with(download, true);
+    check_official();
 }
 
 /// Whether the feed's newest version `target` is newer than the update `waiting` for the restart: the numbers first, then a release
@@ -476,7 +493,7 @@ fn check_with(download: bool, quiet: bool) {
         return;
     }
     let Some(um) = manager() else {
-        notice_only_check(quiet);
+        set(State::NotInstalled);
         return;
     };
     // An update downloaded earlier waits for the restart. The feed is asked anyway: a newer release may have come out since, and
@@ -550,60 +567,70 @@ fn check_with(download: bool, quiet: bool) {
     }
 }
 
-/// Personal build: asks GitHub for the newest release on this copy's channel and only reports it (`State::Notice`). Nothing is
-/// downloaded or installed: an update means pulling the new source and rebuilding, which keeps local changes.
-/// Blocking: call off the UI thread (it is, like every `check`).
-fn notice_only_check(quiet: bool) {
-    if let Some(left) = rate_limit_left(*RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()), std::time::Instant::now()) {
-        if !quiet {
-            set(State::Failed(format!("GitHub rate limit reached. Try again in about {} minutes.", left.as_secs().div_ceil(60))));
-        }
+/// What is known of the official program's releases (Settings > About).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Official {
+    /// Not asked yet.
+    Unknown,
+    /// Nothing newer than the version this copy is made from.
+    Current,
+    /// A newer official version is out. Told and never installed: it is merged into the customized source first.
+    Newer(String),
+    Failed(String),
+}
+
+static OFFICIAL: Mutex<Official> = Mutex::new(Official::Unknown);
+
+pub fn official() -> Official {
+    OFFICIAL.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// The official version this copy is made from (the crate's; the installed package has a version of its own, "-custom.N").
+pub fn official_base() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// Asks GitHub for the newest stable release of the official program and only remembers it for the About page. Nothing is
+/// downloaded. A failed check keeps a newer version that was already found. Blocking: call off the UI thread (every `check` is).
+fn check_official() {
+    if std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
         return;
     }
-    if !quiet {
-        set(State::Checking);
+    if rate_limit_left(*RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()), std::time::Instant::now()).is_some() {
+        return;
     }
-    let current = env!("CARGO_PKG_VERSION");
-    let prereleases = update_channel().effective(current) != crate::settings::UpdateChannel::Stable;
+    let api = OFFICIAL_REPO.replace("https://github.com/", "https://api.github.com/repos/") + "/releases?per_page=30";
     let asked = within(CHECK_TIMEOUT, move || -> Result<Option<String>, String> {
-        let mut resp = crate::addons::agent()
-            .get("https://api.github.com/repos/gelenmedya/rustyfiles/releases?per_page=15")
-            .header("User-Agent", "rustyfiles")
-            .header("Accept", "application/vnd.github+json")
-            .call()
-            .map_err(|e| e.to_string())?;
+        let mut resp =
+            crate::addons::agent().get(api).header("User-Agent", "rustyfiles").header("Accept", "application/vnd.github+json").call().map_err(|e| e.to_string())?;
         let status = resp.status().as_u16();
         let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
         if status != 200 {
-            return Err(if status == 403 || status == 429 { "rate limit".into() } else { format!("GitHub answered {status}") });
+            return Err(if status == 403 || status == 429 { "GitHub rate limit reached".into() } else { format!("GitHub answered {status}") });
         }
-        Ok(newest_release(&body, prereleases))
+        Ok(newest_release(&body))
     });
-    match asked {
-        Some(Ok(Some(tag))) if newer_than_waiting(&tag, current) => {
-            *RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            set(State::Notice(tag.trim_start_matches('v').to_string()));
+    let found = match asked {
+        Some(Ok(Some(tag))) if newer_than_waiting(&tag, official_base()) => Official::Newer(tag.trim_start_matches('v').to_string()),
+        Some(Ok(_)) => Official::Current,
+        Some(Err(e)) => Official::Failed(e),
+        None => Official::Failed("GitHub did not answer within 20 seconds".into()),
+    };
+    if let Official::Failed(e) = &found {
+        log::info!("the official releases could not be read: {e}");
+        if matches!(official(), Official::Newer(_)) {
+            return;
         }
-        Some(Ok(_)) => set(State::UpToDate),
-        Some(Err(e)) => {
-            if is_rate_limit(&e) {
-                *RATE_LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
-            }
-            if !quiet {
-                set(State::Failed(e));
-            }
-        }
-        None if !quiet => set(State::Failed("GitHub did not answer within 20 seconds; check the connection".into())),
-        None => {}
     }
+    *OFFICIAL.lock().unwrap_or_else(|p| p.into_inner()) = found;
 }
 
-/// The tag of the newest published release in GitHub's release list, pre-releases only when asked for. Pure.
-fn newest_release(json: &str, prereleases: bool) -> Option<String> {
+/// The tag of the newest stable release in GitHub's release list (no drafts, no pre-releases). Pure.
+fn newest_release(json: &str) -> Option<String> {
     let list: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
     list.iter()
         .filter(|r| !r["draft"].as_bool().unwrap_or(false))
-        .filter(|r| prereleases || !r["prerelease"].as_bool().unwrap_or(false))
+        .filter(|r| !r["prerelease"].as_bool().unwrap_or(false))
         .filter_map(|r| r["tag_name"].as_str().map(str::to_string))
         .reduce(|best, t| if newer_than_waiting(&t, &best) { t } else { best })
 }
@@ -1234,16 +1261,52 @@ mod important_tests {
 mod waiting_tests {
     use super::newer_than_waiting;
 
-    /// The notice picks the newest published release, skipping drafts, and pre-releases unless the channel takes them.
+    /// Updates are installed from this build's own releases only; the official ones are told and nothing else.
     #[test]
-    fn the_notice_picks_the_newest_release_of_the_channel() {
+    fn only_our_own_releases_are_installed() {
+        assert_ne!(super::REPO, super::OFFICIAL_REPO);
+        assert!(!super::REPO.contains("gelenmedya"));
+        assert_eq!(super::APP_ID, format!("velopack.{}", super::PACK_ID));
+        for ours in ["1.3.3-custom.1", "v1.4.0-custom.12"] {
+            assert!(super::is_custom(ours), "{ours}");
+        }
+        for not in ["1.4.0", "1.4.0-beta.1", "1.4.0-nightly.3", "1.4.0-custom", "1.4.0-custom.x", "1.4.0+custom.1", ""] {
+            assert!(!super::is_custom(not), "{not}");
+        }
+        // the feed is made from our repository and nothing else
+        let src = include_str!("installer.rs");
+        let calls = src.matches(concat!("GithubSource", "::new(")).count();
+        assert_eq!(calls, src.matches(concat!("GithubSource", "::new(REPO, None, false)")).count());
+        assert_eq!(calls, 1);
+    }
+
+    /// The release is packed under the name the program expects, and never by the official workflow's tag.
+    #[test]
+    fn the_release_is_packed_as_this_build() {
+        let yml = include_str!("../../../.github/workflows/custom-release.yml");
+        assert!(yml.contains(&format!("vpk pack -u {} ", super::PACK_ID)));
+        assert!(yml.contains(r#"tags: ["custom-v*"]"#));
+    }
+
+    /// The order of our versions: a later one from the same official version, then one from a newer official version.
+    #[test]
+    fn our_releases_go_up_with_their_number_and_with_the_official_version() {
+        assert!(newer_than_waiting("1.3.3-custom.10", "1.3.3-custom.9"));
+        assert!(newer_than_waiting("1.3.4-custom.1", "1.3.3-custom.10"));
+        assert!(!newer_than_waiting("1.3.3-custom.1", "1.3.3-custom.1"));
+        // the notice compares the official version this copy is made from
+        assert!(newer_than_waiting("1.3.3", "1.3.3-beta.1"));
+    }
+
+    /// The notice picks the newest published stable release: no drafts and no betas.
+    #[test]
+    fn the_notice_picks_the_newest_stable_release() {
         let json = r#"[{"tag_name":"v1.4.0-beta.1","prerelease":true,"draft":false},
                        {"tag_name":"v1.5.0","prerelease":false,"draft":true},
                        {"tag_name":"v1.3.3","prerelease":false,"draft":false},
                        {"tag_name":"v1.3.2","prerelease":false,"draft":false}]"#;
-        assert_eq!(super::newest_release(json, false).as_deref(), Some("v1.3.3"));
-        assert_eq!(super::newest_release(json, true).as_deref(), Some("v1.4.0-beta.1"));
-        assert_eq!(super::newest_release("not json", true), None);
+        assert_eq!(super::newest_release(json).as_deref(), Some("v1.3.3"));
+        assert_eq!(super::newest_release("not json"), None);
     }
 
     /// A release that came out after an update was downloaded replaces it; the same or an older one does not (the user, 2026-12-08).

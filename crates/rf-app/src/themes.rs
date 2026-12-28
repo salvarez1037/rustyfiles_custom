@@ -52,6 +52,44 @@ pub fn dir() -> Option<PathBuf> {
     crate::settings::app_dir().map(|d| d.join("themes"))
 }
 
+/// The themes that come with this personal build, so that every PC it is installed on has them: folder name and `theme.toml`.
+const SHIPPED: &[(&str, &str)] = &[("Dracula", include_str!("../custom_themes/Dracula/theme.toml"))];
+
+/// Beside a shipped theme's `theme.toml`: the file as we last wrote it, which tells a theme the user changed from one that may be
+/// brought up to date.
+const SHIPPED_COPY: &str = ".shipped.toml";
+
+/// Puts the shipped themes into the themes folder (after an install and after each update).
+pub fn write_shipped() {
+    let Some(root) = dir() else { return };
+    for (name, text) in SHIPPED {
+        if let Err(e) = write_shipped_in(&root, name, text) {
+            log::warn!("theme {name}: could not be written: {e}");
+        }
+    }
+}
+
+/// Writes one shipped theme, unless the user changed it. Returns whether `theme.toml` is now the shipped one.
+fn write_shipped_in(root: &Path, name: &str, text: &str) -> std::io::Result<bool> {
+    let folder = root.join(name);
+    let (file, copy) = (folder.join("theme.toml"), folder.join(SHIPPED_COPY));
+    let same = |a: &str, b: &str| a.replace("\r\n", "\n") == b.replace("\r\n", "\n");
+    match std::fs::read_to_string(&file) {
+        Ok(now) => {
+            let untouched = std::fs::read_to_string(&copy).is_ok_and(|last| same(&last, &now));
+            if !untouched && !same(&now, text) {
+                return Ok(false);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::create_dir_all(&folder)?;
+    std::fs::write(&file, text)?;
+    std::fs::write(&copy, text)?;
+    Ok(true)
+}
+
 /// The theme folders there, by name.
 pub fn list() -> Vec<String> {
     let Some(d) = dir() else { return Vec::new() };
@@ -301,6 +339,26 @@ mod tests {
         assert!(!parse("font = ''\ntext_percent = 0").unwrap().has_overrides());
         let plain = parse("[dark]\ntext = '#FFFFFF'").unwrap();
         assert!(plain.font.is_none() && plain.text_percent.is_none());
+    }
+
+    /// The shipped themes set every colour in both modes, arrive on a new PC, follow later releases, and never undo the user's own
+    /// changes.
+    #[test]
+    fn a_shipped_theme_is_updated_until_the_user_changes_it() {
+        for (name, text) in SHIPPED {
+            let t = parse(text).unwrap();
+            assert_eq!((t.dark.len(), t.light.len()), (COLOR_KEYS.len(), COLOR_KEYS.len()), "{name}");
+        }
+        let root = std::env::temp_dir().join(format!("rf-shipped-themes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let file = root.join("T").join("theme.toml");
+        assert!(write_shipped_in(&root, "T", "one\n").unwrap());
+        assert!(write_shipped_in(&root, "T", "two\n").unwrap());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
+        std::fs::write(&file, "mine\n").unwrap();
+        assert!(!write_shipped_in(&root, "T", "three\n").unwrap());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine\n");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
