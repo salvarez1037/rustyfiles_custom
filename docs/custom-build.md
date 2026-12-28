@@ -31,7 +31,8 @@ A theme that every PC should have goes into `crates/rf-app/custom_themes/<name>/
 3. `git merge v<version>` on `custom`, keep the custom changes, test as above, give a copy to try.
 4. After their yes: release it.
 
-After a merge check that `REPO`, `PACK_ID`, `manager()` and `check_official()` in `installer.rs` are still the custom ones (the tests
+After a merge check that `REPO`, `PACK_ID`, `takes()`, `manager()` and `check_official()` in `installer.rs` are still the custom ones, and that
+no second source of updates came in (1.3.5 brought a repository for nightly builds; it was left out). Settings shows no channel to choose. (The tests
 `only_our_own_releases_are_installed` and `the_release_is_packed_as_this_build` fail when they are not).
 
 ## A release

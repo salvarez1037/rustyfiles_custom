@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 /// The vault's file in the settings folder: the whole JSON encrypted with DPAPI, never the passwords as they are.
 const FILE: &str = "archive-passwords.bin";
@@ -281,12 +282,12 @@ pub(crate) fn snapshot() -> Option<Vault> {
 }
 
 /// The password assigned to `archive`'s path, if any. May read the file: call it off the interface thread.
-pub(crate) fn routed_password(archive: &Path) -> Option<String> {
+pub(crate) fn routed_password(archive: &Path) -> Option<Zeroizing<String>> {
     if !enabled() {
         return None;
     }
     ensure_loaded();
-    state().vault.as_ref().and_then(|v| v.routed(archive)).map(|e| e.password.clone())
+    state().vault.as_ref().and_then(|v| v.routed(archive)).map(|e| Zeroizing::new(e.password.clone()))
 }
 
 /// Changes the vault and writes it in the background. Nothing happens while it is off, not read yet, or unreadable (a change
@@ -320,7 +321,7 @@ fn save_latest() {
 
 /// Keeps `password` (and its route) once it has opened `archive`: a wrong password is never saved. Runs in the background; if the
 /// vault was turned off in the meantime nothing is saved.
-pub(crate) fn save_after_check(archive: PathBuf, password: String, label: String, route: Option<Route>) {
+pub(crate) fn save_after_check(archive: PathBuf, password: Zeroizing<String>, label: String, route: Option<Route>) {
     std::thread::spawn(move || {
         let opts = rf_archive::Options { password: Some(password.clone()), ..Default::default() };
         if rf_archive::check_password(&archive, &opts).is_ok() && enabled() {

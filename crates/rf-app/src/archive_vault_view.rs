@@ -4,9 +4,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui_kit::component::input::InputState;
-use gpui_kit::component::{h_flex, v_flex};
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::input::InputState;
+use rf_ui::{h_flex, v_flex};
 
 use crate::archive_vault::{Route, RouteKind};
 use crate::prompt::{Body, Button, Kind, MakeBody, text_box};
