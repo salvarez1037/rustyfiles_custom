@@ -1384,6 +1384,7 @@ fn extract_with_plan(
 ) -> Result<ExtractStats> {
     let kind = kind_of(archive).with_context(|| crate::tr::tr("Desteklenmeyen arşiv türü: {path}").replace("{path}", &archive.display().to_string()))?;
     let mark = zone::of(archive, dest_dir);
+    let new_dir = fs::symlink_metadata(dest_dir).is_err();
     quarantine::create_dir_all(&mark, dest_dir).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &dest_dir.display().to_string()))?;
     // the limit for this extraction's writers, put back however it ends
     struct Limit(u64, zone::Mark);
@@ -1394,14 +1395,19 @@ fn extract_with_plan(
         }
     }
     let _limit = Limit(MAX_BYTES.with(|m| m.replace(opts.max_bytes.unwrap_or(u64::MAX))), MARK.with(|m| m.replace(mark)));
-    match kind {
+    let done = match kind {
         Kind::Zip => extract_zip(archive, dest_dir, opts, collision, progress, cancelled),
         Kind::SevenZ => extract_7z(archive, dest_dir, opts, collision, progress, cancelled),
         Kind::Rar => rar::extract(archive, dest_dir, opts, collision, progress, cancelled),
         Kind::Iso => iso::extract(archive, dest_dir, opts, collision, progress, cancelled),
         k if is_tar(k) => extract_tar(k, archive, dest_dir, opts, progress, cancelled),
         k => extract_single(k, archive, dest_dir, progress, cancelled),
+    };
+    // a password that did not open it leaves no empty folder behind (`remove_dir` takes only an empty one)
+    if new_dir && done.as_ref().is_err_and(|e| e.downcast_ref::<PasswordError>().is_some()) {
+        let _ = fs::remove_dir(dest_dir);
     }
+    done
 }
 
 /// [`extract_with`] the smart way ([`smart_dest`]): returns the stats and the folder that then holds the result.
@@ -4440,6 +4446,31 @@ mod tests {
     }
 
     /// The password is checked up front (ZIP lists fine without one, so a listing can't tell).
+    /// The folder made for an extraction goes again when the password was wrong; one that was there stays.
+    #[test]
+    fn a_wrong_password_leaves_no_empty_folder() {
+        let root = make_tree();
+        for (fmt, name) in [(Format::Zip, "c.zip"), (Format::SevenZ, "c.7z")] {
+            let out = tmp("pwdir");
+            let arch = out.join(name);
+            let co = CompressOptions { password: Some("doğru".into()), ..Default::default() };
+            compress_with(&[root.clone()], &arch, fmt, 5, &co, &mut |_| {}, &|| false).unwrap();
+            let there = out.join("there");
+            fs::create_dir(&there).unwrap();
+            for o in [pw_opts("yanlış"), Options::default()] {
+                let e = extract_asking(&arch, &out, Place::Named, &o, &mut keep_both, &mut |_| {}, &|| false).unwrap_err();
+                assert!(e.downcast_ref::<PasswordError>().is_some(), "{name}: {e:?}");
+                assert!(!out.join("c").exists(), "{name}: an empty folder was left");
+                assert!(extract_with(&arch, &there, &o, &mut |_| {}, &|| false).is_err());
+                assert!(there.exists(), "{name}: the user's own folder stays");
+            }
+            extract_asking(&arch, &out, Place::Named, &pw_opts("doğru"), &mut keep_both, &mut |_| {}, &|| false).unwrap();
+            assert!(out.join("c").is_dir());
+            let _ = fs::remove_dir_all(&out);
+        }
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
     #[test]
     fn check_password_zip_and_7z() {
         let root = make_tree();

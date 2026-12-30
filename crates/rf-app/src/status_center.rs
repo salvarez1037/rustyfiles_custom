@@ -1905,7 +1905,7 @@ pub fn extract_to(cx: &mut App, archives: Vec<std::path::PathBuf>, to: ExtractTo
     let probe = cx.background_spawn(async move {
         // (the parts of one split set are one archive: `one_per_set`; the disk is asked for the set's parts here, off the interface)
         let list = one_per_set(archives, &|p| rf_archive::volume_set(p));
-        let need = list.iter().map(|a| crate::archive_view::needs_password_now(a)).collect::<Vec<bool>>();
+        let need = list.iter().map(|a| crate::archive_view::password_before_extract(a)).collect::<Vec<Option<bool>>>();
         (list, need)
     });
     cx.spawn(async move |cx| {
@@ -1913,7 +1913,10 @@ pub fn extract_to(cx: &mut App, archives: Vec<std::path::PathBuf>, to: ExtractTo
         cx.update(|cx| {
             let mut ask = Vec::new();
             for (a, need) in archives.into_iter().zip(need) {
-                if need { ask.push(a) } else { extract_now(cx, a, to.clone()) }
+                match need {
+                    Some(wrong) => ask.push((a, wrong)),
+                    None => extract_now(cx, a, to.clone()),
+                }
             }
             ask.reverse();
             ask_then_extract(cx, ask, to);
@@ -1993,15 +1996,27 @@ pub(crate) fn ask_secret_in_front(cx: &mut App, archive: std::path::PathBuf, wro
     w.update(cx, |_, window, cx| crate::archive_view::ask_secret(archive, wrong, window, cx, got)).is_ok()
 }
 
-/// Asks for the password of the last archive of `rest`, starts it, and goes on with the others.
-fn ask_then_extract(cx: &mut App, mut rest: Vec<std::path::PathBuf>, to: ExtractTo) {
-    let Some(archive) = rest.pop() else { return };
+/// Asks for the password of the last archive of `rest` (`true`: the last one was wrong), starts it, and goes on with the others. A
+/// password that does not open the archive is asked for again, and nothing is extracted with it.
+fn ask_then_extract(cx: &mut App, mut rest: Vec<(std::path::PathBuf, bool)>, to: ExtractTo) {
+    let Some((archive, wrong)) = rest.pop() else { return };
     let (a, t, r) = (archive.clone(), to.clone(), rest.clone());
-    let asked = ask_password_in_front(cx, archive.clone(), false, move |cx| {
-        extract_now(cx, a.clone(), t.clone());
-        // (the prompt is still closing: the next one opens after it)
-        let (r, t) = (r.clone(), t.clone());
-        cx.defer(move |cx| ask_then_extract(cx, r, t));
+    let asked = ask_password_in_front(cx, archive.clone(), wrong, move |cx| {
+        let (a, t, mut r) = (a.clone(), t.clone(), r.clone());
+        // (off the interface: a 7z or RAR password takes a while to work out)
+        let probe = a.clone();
+        let check = cx.background_spawn(async move { crate::archive_view::password_before_extract(&probe) });
+        cx.spawn(async move |cx| {
+            let again = check.await;
+            cx.update(|cx| {
+                match again {
+                    Some(wrong) => r.push((a, wrong)),
+                    None => extract_now(cx, a, t.clone()),
+                }
+                ask_then_extract(cx, r, t);
+            });
+        })
+        .detach();
     });
     if asked {
         return;

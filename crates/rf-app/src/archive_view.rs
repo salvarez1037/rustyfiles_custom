@@ -310,6 +310,28 @@ pub fn needs_password_now(archive: &Path) -> bool {
     !has_password(file) && rf_archive::needs_password(file).unwrap_or(false) && !try_routed(archive, file)
 }
 
+/// Before the whole archive is extracted: `Some(false)` = its password is to be asked for, `Some(true)` = the one we have does not
+/// open it (and is forgotten), `None` = go ahead. Disk access.
+///
+/// WHY: the password typed or picked was not checked before the extraction started. A wrong one left an empty folder, and only the
+/// status center said why; the password box was gone.
+pub fn password_before_extract(archive: &Path) -> Option<bool> {
+    if needs_password_now(archive) {
+        return Some(false);
+    }
+    let opts = options(archive);
+    opts.password.as_ref()?;
+    let real = if archive.exists() { None } else { member_file(archive) };
+    match rf_archive::check_password(real.as_deref().unwrap_or(archive), &opts) {
+        Err(e) if password_problem(&e) == Some(true) => {
+            set_password(archive, None);
+            Some(true)
+        }
+        // (anything else that is wrong with the archive is the extraction's to say)
+        _ => None,
+    }
+}
+
 /// An operation of ours is rewriting `archive` right now (how many: a paste and a delete of one archive can run at once). A change
 /// notice in the middle of one says nothing about what the archive will hold — the file can even be unreadable while it is written —
 /// so the folder view's watcher waits for the end of it: [`finish_write`] reads the panes again itself.
@@ -602,10 +624,11 @@ pub fn ask_secret(archive: PathBuf, wrong: bool, window: &mut gpui::Window, cx: 
     use crate::prompt::{Button, Check, Choice, Fill, Kind};
     use std::cell::Cell;
     use std::rc::Rc;
-    let msg = if routed_failed(&archive) {
-        t!("The password assigned to this path did not work.")
-    } else if wrong {
+    // (`wrong` first: it is about the password just typed or picked, also where the assigned one failed before it)
+    let msg = if wrong {
         t!("Parola yanlış. Tekrar deneyin.")
+    } else if routed_failed(&archive) {
+        t!("The password assigned to this path did not work.")
     } else {
         t!("Bu arşiv parola ile korunuyor.")
     };
@@ -2303,6 +2326,23 @@ mod tests {
         let (base, zip) = locked_zip("ex", "p.zip", "x");
         crate::archive_vault::set_for_test(Some(vault_with("x", file_route(&zip))));
         assert!(!needs_password_now(&zip));
+        done(&base, &[&zip]);
+    }
+
+    /// A wrong password, typed or picked from the vault, is found before anything is extracted, so that the box can ask again.
+    #[test]
+    fn a_wrong_password_is_found_before_the_extraction() {
+        let _g = crate::archive_vault::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, zip) = locked_zip("before", "p.zip", "x");
+        crate::archive_vault::set_for_test(None);
+        assert_eq!(password_before_extract(&zip), Some(false), "no password yet");
+        set_password(&zip, Some(Zeroizing::new("y".into())));
+        assert_eq!(password_before_extract(&zip), Some(true));
+        assert!(options(&zip).password.is_none(), "the wrong one is forgotten");
+        assert_eq!(password_before_extract(&zip), Some(false));
+        set_password(&zip, Some(Zeroizing::new("x".into())));
+        assert_eq!(password_before_extract(&zip), None);
+        assert!(options(&zip).password.is_some(), "kept for the extraction");
         done(&base, &[&zip]);
     }
 
